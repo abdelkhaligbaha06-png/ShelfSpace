@@ -31,3 +31,11 @@ class Loan:
     borrower_name: str
     due_date: date
     returned: bool = False
+
+
+@dataclass
+class BookSearchResult:
+    """Represents a book matched by a search query with its relevance score."""
+
+    book: Book
+    score: int
