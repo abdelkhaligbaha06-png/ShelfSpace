@@ -4,7 +4,29 @@ import uuid
 from datetime import date, timedelta
 from typing import List, Optional, Protocol
 
+from cache import LRUCache
+from errors import (
+    BookNotFoundError,
+    LoanAlreadyReturnedError,
+    LoanNotFoundError,
+    NoCopyAvailableError,
+)
 from models import Book, BookSearchResult, Copy, Loan
+
+__all__ = [
+    "BookRepositoryProtocol",
+    "CopyRepositoryProtocol",
+    "LoanRepositoryProtocol",
+    "SupportsAvailabilityUpdate",
+    "SupportsLoanReturnUpdate",
+    "SupportsAtomicCheckout",
+    "SupportsAtomicReturn",
+    "NoCopyAvailableError",
+    "BookNotFoundError",
+    "LoanNotFoundError",
+    "LoanAlreadyReturnedError",
+    "LibraryService",
+]
 
 
 class BookRepositoryProtocol(Protocol):
@@ -39,20 +61,31 @@ class LoanRepositoryProtocol(Protocol):
         ...
 
 
-class NoCopyAvailableError(Exception):
-    """Raised when a checkout is requested but no available copy exists."""
+class SupportsAvailabilityUpdate(Protocol):
+    def update_availability(self, copy_id: str, is_available: bool) -> None:
+        ...
 
 
-class BookNotFoundError(NoCopyAvailableError):
-    """Raised when a checkout is requested for an ISBN that does not exist."""
+class SupportsLoanReturnUpdate(Protocol):
+    def update_returned(self, loan_id: str, returned: bool) -> None:
+        ...
 
 
-class LoanNotFoundError(Exception):
-    """Raised when a loan cannot be found by its ID."""
+class SupportsAtomicCheckout(Protocol):
+    def checkout_atomic(
+        self,
+        *,
+        isbn: str,
+        borrower_name: str,
+        loan_id: str,
+        due_date: date,
+    ) -> Loan:
+        ...
 
 
-class LoanAlreadyReturnedError(Exception):
-    """Raised when attempting to return a loan that was already returned."""
+class SupportsAtomicReturn(Protocol):
+    def return_atomic(self, *, loan_id: str) -> Loan:
+        ...
 
 
 class LibraryService:
@@ -63,10 +96,16 @@ class LibraryService:
         book_repo: BookRepositoryProtocol,
         copy_repo: CopyRepositoryProtocol,
         loan_repo: LoanRepositoryProtocol,
+        *,
+        search_cache: LRUCache[tuple[str, int], list[BookSearchResult]] | None = None,
+        search_cache_size: int = 128,
+        atomic_store: SupportsAtomicCheckout | SupportsAtomicReturn | None = None,
     ) -> None:
         self._book_repo = book_repo
         self._copy_repo = copy_repo
         self._loan_repo = loan_repo
+        self._search_cache = search_cache or LRUCache(max_size=search_cache_size)
+        self._atomic_store = atomic_store
 
     def checkout(
         self,
@@ -80,6 +119,20 @@ class LibraryService:
         The checkout_date parameter defaults to today and exists to make testing
         deterministic.
         """
+        due_date = (checkout_date or date.today()) + timedelta(days=14)
+        loan_id = str(uuid.uuid4())
+
+        atomic_checkout = getattr(self._atomic_store, "checkout_atomic", None)
+        if callable(atomic_checkout):
+            loan = atomic_checkout(
+                isbn=isbn,
+                borrower_name=borrower_name,
+                loan_id=loan_id,
+                due_date=due_date,
+            )
+            self._invalidate_search_cache()
+            return loan
+
         book = self._book_repo.get(isbn)
         if book is None:
             raise BookNotFoundError(f"No book found for ISBN '{isbn}'.")
@@ -92,17 +145,25 @@ class LibraryService:
 
         available_copy.is_available = False
         loan = Loan(
-            loan_id=str(uuid.uuid4()),
+            loan_id=loan_id,
             copy=available_copy,
             borrower_name=borrower_name,
-            due_date=(checkout_date or date.today()) + timedelta(days=14),
+            due_date=due_date,
             returned=False,
         )
         self._loan_repo.add(loan)
+        self._maybe_update_copy_availability(available_copy.copy_id, False)
+        self._invalidate_search_cache()
         return loan
 
     def return_copy(self, loan_id: str) -> Loan:
         """Return a borrowed copy and mark its loan as completed."""
+        atomic_return = getattr(self._atomic_store, "return_atomic", None)
+        if callable(atomic_return):
+            loan = atomic_return(loan_id=loan_id)
+            self._invalidate_search_cache()
+            return loan
+
         loan = self._loan_repo.get(loan_id)
         if loan is None:
             raise LoanNotFoundError(f"Loan with ID '{loan_id}' was not found.")
@@ -113,6 +174,9 @@ class LibraryService:
 
         loan.returned = True
         loan.copy.is_available = True
+        self._maybe_update_loan_returned(loan.loan_id, True)
+        self._maybe_update_copy_availability(loan.copy.copy_id, True)
+        self._invalidate_search_cache()
         return loan
 
     def get_loan(self, loan_id: str) -> Loan:
@@ -129,8 +193,14 @@ class LibraryService:
     def search_books(self, query: str, limit: int = 10) -> List[BookSearchResult]:
         """Search books by title/author and return relevance-ranked results."""
         normalized_query = query.strip().lower()
+        safe_limit = max(limit, 0)
+        cache_key = (normalized_query, safe_limit)
         if not normalized_query:
             return []
+
+        cached = self._search_cache.get(cache_key)
+        if cached is not None:
+            return self._copy_search_results(cached)
 
         scored_books: List[BookSearchResult] = []
         seen_isbns: set[str] = set()
@@ -148,7 +218,9 @@ class LibraryService:
             key=lambda result: (result.book.title.lower(), result.book.isbn),
         )
         ranked_books = sorted(ranked_books, key=lambda result: result.score, reverse=True)
-        return ranked_books[: max(limit, 0)]
+        result = ranked_books[:safe_limit]
+        self._search_cache.set(cache_key, result)
+        return self._copy_search_results(result)
 
     def _score_book(self, book: Book, normalized_query: str) -> int:
         """Calculate relevance score for a book against a normalized query."""
@@ -169,3 +241,20 @@ class LibraryService:
             if copy.book.isbn == isbn and copy.is_available:
                 return copy
         return None
+
+    def _invalidate_search_cache(self) -> None:
+        self._search_cache.clear()
+
+    def _maybe_update_copy_availability(self, copy_id: str, is_available: bool) -> None:
+        update = getattr(self._copy_repo, "update_availability", None)
+        if callable(update):
+            update(copy_id, is_available)
+
+    def _maybe_update_loan_returned(self, loan_id: str, returned: bool) -> None:
+        update = getattr(self._loan_repo, "update_returned", None)
+        if callable(update):
+            update(loan_id, returned)
+
+    @staticmethod
+    def _copy_search_results(results: list[BookSearchResult]) -> list[BookSearchResult]:
+        return [BookSearchResult(book=Book(**item.book.__dict__), score=item.score) for item in results]

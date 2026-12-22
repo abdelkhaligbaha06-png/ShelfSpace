@@ -4,12 +4,8 @@ from datetime import date
 
 import pytest
 
-from library_service import (
-    LibraryService,
-    LoanAlreadyReturnedError,
-    LoanNotFoundError,
-    NoCopyAvailableError,
-)
+from errors import LoanAlreadyReturnedError, LoanNotFoundError, NoCopyAvailableError
+from library_service import LibraryService
 from models import Book, Copy
 from store import BookRepository, CopyRepository, LoanRepository
 

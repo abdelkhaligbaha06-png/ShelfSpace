@@ -7,13 +7,13 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from library_service import (
+from errors import (
     BookNotFoundError,
-    LibraryService,
     LoanAlreadyReturnedError,
     LoanNotFoundError,
     NoCopyAvailableError,
 )
+from library_service import LibraryService
 from models import Book, BookSearchResult, Loan
 from sample_data import build_library_service
 
@@ -68,10 +68,20 @@ def loan_to_response(loan: Loan) -> LoanResponse:
     )
 
 
-def create_app(service: LibraryService | None = None) -> FastAPI:
+def create_app(
+    service: LibraryService | None = None,
+    *,
+    seed: bool = True,
+    storage: str | None = None,
+    db_path: str | None = None,
+) -> FastAPI:
     """Create a FastAPI app wired to a LibraryService."""
-    app = FastAPI(title="ShelfSpace", version="0.2.0")
-    app.state.service = service or build_library_service(seed=True)
+    app = FastAPI(title="ShelfSpace", version="0.3.0")
+    app.state.service = service or build_library_service(
+        seed=seed,
+        storage=storage,
+        db_path=db_path,
+    )
 
     @app.exception_handler(RequestValidationError)
     def validation_exception_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:

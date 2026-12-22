@@ -1,7 +1,17 @@
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
+from db import initialize_database
 from library_service import LibraryService
 from models import Book, Copy
+from sqlite_store import (
+    SqliteBookRepository,
+    SqliteCheckoutStore,
+    SqliteCopyRepository,
+    SqliteLoanRepository,
+)
 from store import BookRepository, CopyRepository, LoanRepository
 
 
@@ -32,8 +42,8 @@ SAMPLE_BOOKS: list[tuple[Book, int]] = [
 
 
 def seed_repositories(
-    book_repo: BookRepository,
-    copy_repo: CopyRepository,
+    book_repo: BookRepository | SqliteBookRepository,
+    copy_repo: CopyRepository | SqliteCopyRepository,
     *,
     force: bool = False,
 ) -> None:
@@ -44,7 +54,6 @@ def seed_repositories(
     if not force and (book_repo.list() or copy_repo.list()):
         return
 
-    copy_count = 0
     for book, copies in SAMPLE_BOOKS:
         existing = book_repo.get(book.isbn)
         if existing is None:
@@ -55,25 +64,69 @@ def seed_repositories(
 
         for i in range(copies):
             copy_id = f"{catalog_book.isbn}-copy-{i + 1}"
-            if copy_repo.get(copy_id) is None:
+            existing_copy = copy_repo.get(copy_id) if hasattr(copy_repo, "get") else None
+            if existing_copy is None:
                 copy_repo.add(Copy(copy_id=copy_id, book=catalog_book))
-                copy_count += 1
 
-    # copy_count is intentionally not returned; function is a simple setup helper.
-    _ = copy_count
+
+def get_storage_config() -> tuple[str, str]:
+    """Read storage configuration from environment with safe defaults."""
+    storage = os.getenv("SHELFSPACE_STORAGE", "memory").strip().lower() or "memory"
+    db_path = os.getenv("SHELFSPACE_DB_PATH", "shelfspace.db").strip() or "shelfspace.db"
+    return storage, db_path
 
 
 def build_library_service(
     *,
     seed: bool = True,
-    book_repo: BookRepository | None = None,
-    copy_repo: CopyRepository | None = None,
-    loan_repo: LoanRepository | None = None,
+    book_repo: BookRepository | SqliteBookRepository | None = None,
+    copy_repo: CopyRepository | SqliteCopyRepository | None = None,
+    loan_repo: LoanRepository | SqliteLoanRepository | None = None,
+    storage: str | None = None,
+    db_path: str | None = None,
+    search_cache_size: int = 128,
 ) -> LibraryService:
-    """Create a LibraryService wired to in-memory repositories."""
-    books = book_repo or BookRepository()
-    copies = copy_repo or CopyRepository()
-    loans = loan_repo or LoanRepository()
+    """Create a LibraryService wired to the configured storage backend."""
+    selected_storage, configured_db_path = get_storage_config()
+    backend = (storage or selected_storage).strip().lower()
+    resolved_db_path = str(Path(db_path or configured_db_path))
+
+    if book_repo is not None or copy_repo is not None or loan_repo is not None:
+        books = book_repo or BookRepository()
+        copies = copy_repo or CopyRepository()
+        loans = loan_repo or LoanRepository()
+        if seed:
+            seed_repositories(books, copies)
+        atomic_store = SqliteCheckoutStore(resolved_db_path) if backend == "sqlite" and isinstance(books, SqliteBookRepository) else None
+        return LibraryService(
+            books,
+            copies,
+            loans,
+            search_cache_size=search_cache_size,
+            atomic_store=atomic_store,
+        )
+
+    if backend == "sqlite":
+        initialize_database(resolved_db_path)
+        books = SqliteBookRepository(resolved_db_path)
+        copies = SqliteCopyRepository(resolved_db_path)
+        loans = SqliteLoanRepository(resolved_db_path)
+        if seed:
+            seed_repositories(books, copies)
+        return LibraryService(
+            books,
+            copies,
+            loans,
+            search_cache_size=search_cache_size,
+            atomic_store=SqliteCheckoutStore(resolved_db_path),
+        )
+
+    if backend != "memory":
+        raise ValueError("SHELFSPACE_STORAGE must be 'memory' or 'sqlite'")
+
+    books = BookRepository()
+    copies = CopyRepository()
+    loans = LoanRepository()
     if seed:
         seed_repositories(books, copies)
-    return LibraryService(books, copies, loans)
+    return LibraryService(books, copies, loans, search_cache_size=search_cache_size)
