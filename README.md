@@ -50,6 +50,7 @@ ShelfSpace supports two backends (default is in-memory):
 - `SHELFSPACE_STORAGE=memory` (default)
 - `SHELFSPACE_STORAGE=sqlite`
 - `SHELFSPACE_DB_PATH=shelfspace.db` (SQLite file path; used when storage is `sqlite`)
+- `SHELFSPACE_SEARCH_CACHE_SIZE=128` (LRU cache max entries, default `128`)
 
 Examples:
 
@@ -61,6 +62,7 @@ python -m uvicorn main:app --reload
 # SQLite persistent backend
 $env:SHELFSPACE_STORAGE = "sqlite"
 $env:SHELFSPACE_DB_PATH = "shelfspace.db"
+$env:SHELFSPACE_SEARCH_CACHE_SIZE = "256"
 python -m uvicorn main:app --reload
 ```
 
@@ -83,10 +85,12 @@ python -m uvicorn main:app --reload
 | Method | Path | Description | Success | Error cases |
 |---|---|---|---:|---|
 | `GET` | `/books` | List catalog books | `200` | - |
+| `POST` | `/books/import` | Bulk import books (set-based ISBN dedupe) | `201` | `400` invalid body |
 | `GET` | `/books/search?q=<query>` | Relevance-ranked book search (cached) | `200` | Empty/whitespace query returns `[]` |
 | `POST` | `/checkout` | Checkout an available copy by ISBN | `201` | `400` invalid body, `404` unknown ISBN, `409` no available copies |
 | `POST` | `/return/{loan_id}` | Return a borrowed copy | `200` | `404` unknown loan, `409` already returned |
 | `GET` | `/loans/{loan_id}` | Get loan details | `200` | `404` unknown loan |
+| `GET` | `/health` | Health check (storage, DB connectivity, cache size) | `200` | `503` when SQLite DB is unavailable |
 
 ## Request/Response Examples
 
@@ -116,6 +120,36 @@ python -m uvicorn main:app --reload
 }
 ```
 
+## Bulk Import (Week 4)
+
+`POST /books/import` accepts:
+
+```json
+{
+  "books": [
+    {"title": "Clean Code", "author": "Robert C. Martin", "isbn": "978-0132350884"}
+  ]
+}
+```
+
+Response:
+
+```json
+{
+  "added": 1,
+  "skipped_duplicates": 0,
+  "total": 1
+}
+```
+
+Import behavior:
+- Business logic is in `LibraryService.import_books()` (API only validates/maps).
+- Uses a set of seen ISBNs for efficient deduplication.
+- Dedupes repeated ISBNs inside the payload and ISBNs already present in storage.
+- Each unique new ISBN is added once.
+- Works with both memory and SQLite backends.
+- Search cache is invalidated only when at least one book is actually added.
+
 ## Search Scoring and LRU Cache
 
 `LibraryService.search_books(query, limit=10)`:
@@ -128,7 +162,8 @@ python -m uvicorn main:app --reload
 LRU cache behavior:
 - Cache key is `(normalized_query, limit)`.
 - Backed by `collections.OrderedDict` (LRU eviction when max size exceeded).
-- Cache is invalidated after successful checkout and successful return (to prevent stale availability-driven assumptions and keep behavior consistent).
+- Max size is configurable via `SHELFSPACE_SEARCH_CACHE_SIZE` (default `128`).
+- Cache is invalidated after successful checkout, successful return, and successful bulk imports that add books.
 - Cached values are copied on get/set to prevent callers from mutating cached entries.
 
 ## SQLite Persistence and Concurrency Protection
@@ -152,6 +187,12 @@ Atomic checkout (SQLite mode):
 Atomic return (SQLite mode):
 - `return_atomic()` also runs in a transaction (`BEGIN IMMEDIATE`) to validate loan state, mark loan returned, and mark copy available consistently.
 
+## Structured Logging and Health
+
+- FastAPI middleware logs each request with `method`, `path`, `status`, and `duration_ms` using Python `logging` (no `print()`).
+- `GET /health` returns app health, storage backend, DB connectivity, and cache `size`/`max_size`.
+- In SQLite mode, `/health` performs a real lightweight DB check (`SELECT 1`); it returns `503` when unavailable.
+
 ## Running Tests
 
 Run Week 1 unit tests only:
@@ -172,11 +213,22 @@ Run Week 3 tests only:
 python -m pytest -v tests/test_sqlite_persistence.py tests/test_cache.py tests/test_concurrency.py
 ```
 
+Run Week 4 tests only:
+
+```powershell
+python -m pytest -v tests/test_import.py tests/api/test_import_and_health.py
+```
+
 Run the full test suite:
 
 ```powershell
 python -m pytest -v
 ```
+
+## CI and Deployment
+
+- GitHub Actions workflow: `.github/workflows/ci.yml` (runs on every push and pull request; installs `requirements.txt`; runs `python -m pytest -v`).
+- Deployment and operations guide: `DEPLOY.md`.
 
 ## Notes / Limitations
 

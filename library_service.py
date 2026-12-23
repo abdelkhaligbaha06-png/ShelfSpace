@@ -190,6 +190,35 @@ class LibraryService:
         """Return all books in the catalog."""
         return self._book_repo.list()
 
+    def import_books(self, books: list[dict[str, str]]) -> dict[str, int]:
+        """Bulk import books with set-based ISBN deduplication.
+
+        Dedupes repeated ISBNs in the payload and ISBNs already in storage.
+        Returns counts for added and skipped duplicate records.
+        """
+        seen_isbns: set[str] = set()
+        added = 0
+        skipped_duplicates = 0
+
+        for item in books:
+            isbn = item["isbn"]
+            if isbn in seen_isbns or self._book_repo.get(isbn) is not None:
+                skipped_duplicates += 1
+                continue
+
+            seen_isbns.add(isbn)
+            self._book_repo.add(Book(title=item["title"], author=item["author"], isbn=isbn))
+            added += 1
+
+        if added > 0:
+            self._invalidate_search_cache()
+
+        return {
+            "added": added,
+            "skipped_duplicates": skipped_duplicates,
+            "total": len(books),
+        }
+
     def search_books(self, query: str, limit: int = 10) -> List[BookSearchResult]:
         """Search books by title/author and return relevance-ranked results."""
         normalized_query = query.strip().lower()
@@ -221,6 +250,10 @@ class LibraryService:
         result = ranked_books[:safe_limit]
         self._search_cache.set(cache_key, result)
         return self._copy_search_results(result)
+
+    def cache_stats(self) -> dict[str, int]:
+        """Return current search cache statistics."""
+        return self._search_cache.stats()
 
     def _score_book(self, book: Book, normalized_query: str) -> int:
         """Calculate relevance score for a book against a normalized query."""

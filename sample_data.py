@@ -69,11 +69,18 @@ def seed_repositories(
                 copy_repo.add(Copy(copy_id=copy_id, book=catalog_book))
 
 
-def get_storage_config() -> tuple[str, str]:
+def get_storage_config() -> tuple[str, str, int]:
     """Read storage configuration from environment with safe defaults."""
     storage = os.getenv("SHELFSPACE_STORAGE", "memory").strip().lower() or "memory"
     db_path = os.getenv("SHELFSPACE_DB_PATH", "shelfspace.db").strip() or "shelfspace.db"
-    return storage, db_path
+    raw_cache_size = os.getenv("SHELFSPACE_SEARCH_CACHE_SIZE", "128").strip() or "128"
+    try:
+        cache_size = int(raw_cache_size)
+    except ValueError as exc:
+        raise ValueError("SHELFSPACE_SEARCH_CACHE_SIZE must be an integer") from exc
+    if cache_size < 1:
+        raise ValueError("SHELFSPACE_SEARCH_CACHE_SIZE must be at least 1")
+    return storage, db_path, cache_size
 
 
 def build_library_service(
@@ -84,12 +91,13 @@ def build_library_service(
     loan_repo: LoanRepository | SqliteLoanRepository | None = None,
     storage: str | None = None,
     db_path: str | None = None,
-    search_cache_size: int = 128,
+    search_cache_size: int | None = None,
 ) -> LibraryService:
     """Create a LibraryService wired to the configured storage backend."""
-    selected_storage, configured_db_path = get_storage_config()
+    selected_storage, configured_db_path, configured_cache_size = get_storage_config()
     backend = (storage or selected_storage).strip().lower()
     resolved_db_path = str(Path(db_path or configured_db_path))
+    resolved_cache_size = configured_cache_size if search_cache_size is None else search_cache_size
 
     if book_repo is not None or copy_repo is not None or loan_repo is not None:
         books = book_repo or BookRepository()
@@ -102,7 +110,7 @@ def build_library_service(
             books,
             copies,
             loans,
-            search_cache_size=search_cache_size,
+            search_cache_size=resolved_cache_size,
             atomic_store=atomic_store,
         )
 
@@ -117,7 +125,7 @@ def build_library_service(
             books,
             copies,
             loans,
-            search_cache_size=search_cache_size,
+            search_cache_size=resolved_cache_size,
             atomic_store=SqliteCheckoutStore(resolved_db_path),
         )
 
@@ -129,4 +137,4 @@ def build_library_service(
     loans = LoanRepository()
     if seed:
         seed_repositories(books, copies)
-    return LibraryService(books, copies, loans, search_cache_size=search_cache_size)
+    return LibraryService(books, copies, loans, search_cache_size=resolved_cache_size)

@@ -43,6 +43,10 @@ class LRUCache(Generic[K, V]):
         with self._lock:
             self._items.clear()
 
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {"size": len(self._items), "max_size": self._max_size}
+
     def __len__(self) -> int:
         with self._lock:
             return len(self._items)
